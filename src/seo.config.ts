@@ -57,6 +57,9 @@ export const seo: SeoConfig = {
       "title": "Command Center"
     },
     {
+      "path": "/llms.txt"
+    },
+    {
       "path": "/login",
       "title": "Welcome & Sign In"
     },
@@ -70,7 +73,13 @@ export const seo: SeoConfig = {
       "path": "/reminders"
     },
     {
+      "path": "/robots.txt"
+    },
+    {
       "path": "/settings"
+    },
+    {
+      "path": "/sitemap.xml"
     },
     {
       "path": "/tasks",
@@ -78,6 +87,18 @@ export const seo: SeoConfig = {
     }
   ],
   "paths": [
+    "/",
+    "/llms.txt",
+    "/login",
+    "/notes",
+    "/notifications",
+    "/reminders",
+    "/robots.txt",
+    "/settings",
+    "/sitemap.xml",
+    "/tasks"
+  ],
+  "privatePaths": [
     "/",
     "/login",
     "/notes",

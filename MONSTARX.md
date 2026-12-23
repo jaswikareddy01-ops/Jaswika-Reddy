@@ -12,6 +12,8 @@ These files are always present and cannot be edited. Read them with `read_file`.
 | --- | --- | --- |
 | `src/lib/monstarx/clipboard.ts` | `copyText(text)` with an iframe-safe fallback | Routes and components |
 | `src/lib/monstarx/calendar.ts` | `calendarDateKey(instant, timeZone)`, `browserTimeZone()`: Gregorian day keys in an explicit timezone | Anywhere; resolve the browser timezone after hydration |
+| `src/lib/monstarx/checkout.ts` | `useCheckout()`, `checkoutLink()`, `handoffCheckout()`: bounded hosted checkout actions and preview-safe navigation | Routes and components |
+| `src/lib/monstarx/stripe.server.ts` | `stripeRequest()`, `createCheckoutSession()`, `retrieveCheckoutSession()`, `reconcileCheckoutSession()`, `StripeRequestError`: bounded Stripe calls and session reconciliation | Server code only; import inside a server function handler or server route |
 | `src/lib/monstarx/cloudflare.ts` | `cloudflare`: the owner's own Cloudflare account — KV, R2, Queues, Vectorize, Workers AI, Browser Rendering, Images, Analytics Engine | Server code only |
 | `src/lib/monstarx/map.tsx` | `<Map>`: a pannable, zoomable map with no API key | Routes and components |
 | `src/lib/monstarx/world.tsx` | `<WorldMap>`: a clickable map of the world, no key and no network | Routes and components |
@@ -19,10 +21,11 @@ These files are always present and cannot be edited. Read them with `read_file`.
 | `src/lib/monstarx/world-shapes.ts` | The country outlines `<WorldMap>` draws (loaded by it, never imported by the app) | Nothing imports it |
 | `src/lib/monstarx/firebase.ts` | `firestore`, `firebaseAuth`, `firebaseStorage`, `firebaseMessaging`, `firebaseRealtime`: the owner's own Firebase project, when its connector is connected | Server code only |
 | `src/lib/monstarx/country-data.ts` | `countryData`: live public data of Singapore, Japan, Malaysia, India, Indonesia, the UAE and the Philippines, when the owner switched the country on | Server code only |
+| `src/lib/monstarx/validation.ts` | `validateInput(schema, input)` and `invalidInput(message, fieldErrors)`: safe shared validation results | Browser and server |
 | `src/lib/actions.ts` | `useAction()` and `useOptimisticAction()`: buttons that answer at once; `messageOf()` turns action errors into the app's language | Routes and components |
-| `src/lib/auth.ts` | Better Auth on the server: email and password accounts, Google sign-in when the owner turns it on, the admin plugin, password reset emails. `getAuth()` | Server code only (`src/server/*.ts`, server routes) |
+| `src/lib/auth.ts` | Better Auth on the server: email and password accounts, Google sign-in when the owner turns it on, the admin plugin, password reset emails. `getAuth()`; `withoutBrowserToken()`, which the auth route uses so a browser keeps its cookie and only a linked mobile app gets a sign-in token | Server code only (`src/server/*.ts`, server routes) |
 | `src/lib/auth-client.ts` | `authClient`, Better Auth in the browser | Routes and components |
-| `src/lib/auth-popup.ts` | `framedSignIn()`: Google sign-in in a pop-up when the app runs in a frame (the MonstarX preview); used by `auth.ts` | Nothing imports it but `auth.ts` |
+| `src/lib/auth-popup.ts` | `framedSignIn()` handles Google sign-in in the MonstarX preview pop-up. `mobileSignIn()` handles provider discovery, Google browser handoff and native Apple sign-in challenges for a configured linked mobile app. | Nothing imports it but `auth.ts` |
 | `src/lib/session.ts` | `getSessionUser()` and `getSignInOptions()`, server functions | Routes and components |
 | `src/lib/session.server.ts` | `currentUser()`, `requireUser()` and the `SessionUser` type | Server code only |
 | `src/routes/api/auth.$.ts` | Better Auth's endpoints at `/api/auth/*` | Nothing imports it |
@@ -43,13 +46,55 @@ by the preview's dev server from the files in `src/routes`; it is not stored in 
 editing `src/routes`.
 
 `src/seo.config.ts` is written by the app owner's SEO/GEO tab. It is part of the project — you may read it — but you
-must never edit it directly. For an explicit Build request to fix SEO wording, use get_seo_settings and update_seo_settings with the revision you read. They update the same owner settings, preserving unrelated fields. Verify rendered titles with check_project; saved preview settings reach the published site only after publishing again.
+must never edit it directly. For an explicit Build request to change SEO, use get_seo_settings and update_seo_settings with the revision you read. The tool supports wording, global/page image, imageAlt, twitterCard, page noindex, robots.disallow and sitemap.exclude. It updates the same owner settings, preserving unrelated fields; preserve existing unrelated exclusion-list entries too. Global indexability, siteUrl, locale, robots mode, custom robots and AI crawler policy remain controlled by the owner's tab. Verify rendered metadata and crawl files with check_project; saved preview settings reach the published site only after publishing again.
 
 ## Calendar dates and timezones
 
 Use `calendarDateKey(instant, timeZone)` from `@/lib/monstarx/calendar` for journal days, daily grouping and local-date filters. For example, `calendarDateKey('2026-10-10T19:27:57.355Z', 'Australia/Melbourne')` is `2026-10-11`, while UTC is `2026-10-10`. `toISOString().slice(0, 10)` always gives the UTC day and must not stand in for a user's local day.
 
 Resolve `browserTimeZone()` in an effect or event handler; it returns null during SSR. Keep the UI loading until the user's zone is known, or use a persisted, validated account timezone for server queries. Pass that same explicit zone through save, reload, aggregation and filters. Never substitute the server's timezone during SSR. Ask which zone the business uses when it differs from the user's browser. Store date-only inputs as `YYYY-MM-DD` strings without parsing them as UTC instants; store absolute events as ISO timestamps with an offset or Z. Validate the timezone on the server. The helper rejects invalid zones, invalid instants and ambiguous local timestamp strings. Check midnight, daylight-saving changes and reload using the actual timezone; do not fake Intl or Date to claim browser QA coverage.
+
+## Clean URLs and search parameters
+
+When building a route, keep optional view defaults out of its URL while keeping selected state shareable.
+For example, the current week's short timetable should use `/`; another week uses `/?week=1`, and the full
+timetable uses `/?full=true`. `validateSearch` supplies typed defaults for loaders and components, but TanStack
+can also serialize them into links and server redirects unless the route strips those defaults.
+
+Use route-local search middleware with the same defaults as validation. Add these options to the page's route,
+keeping its component, loaders and other options:
+
+```tsx
+import { createFileRoute, stripSearchParams } from '@tanstack/react-router'
+
+const defaults = { week: 0, full: false }
+
+export const Route = createFileRoute('/')({
+  validateSearch: (search: Record<string, unknown>) => ({
+    week: Math.max(0, Math.min(11, Math.trunc(Number(search.week) || defaults.week))),
+    full: search.full === true || search.full === 'true',
+  }),
+  search: { middlewares: [stripSearchParams(defaults)] },
+  // Keep this page's component, loader, loaderDeps and other route options.
+})
+```
+
+Components and loaders still receive `week: 0` and `full: false` when those parameters are absent. Links and
+`navigate` may pass the complete typed search state; the middleware removes only matching defaults, retaining
+non-default values. Do not remove every false, zero or empty value by truthiness: a value is redundant only
+when its absence produces the same behavior.
+
+Only list optional view defaults in `stripSearchParams`. Never use `stripSearchParams(true)`, clear the entire
+query string, or put a blanket cleanup redirect in the router, server or publishing layer. Preserve required
+table/tenant/record identifiers, authentication/reset/invitation/payment tokens, callback parameters and
+non-default filters or languages. Validate each route's own inputs without dropping unrelated parameters
+needed by another flow. A QR table identifier is context, not a cosmetic default; do not invent a demo table
+or identity to make `/` load. Preserve existing URL contracts during unrelated edits; this guidance does not
+authorize a migration of existing routes.
+
+Check a direct load of the bare route, a link back to default state, non-default selections, reload and browser
+back/forward. The bare route must remain clean without a redirect that adds defaults, while selected state and
+required context survive links and reload. Do not hide a server redirect with a client-only `replaceState` effect.
 
 ## Search engines and AI answers
 
@@ -71,7 +116,22 @@ export const Route = createRootRoute({
 
 **Never write meta tags into a route's `head()`** to give a page a title or a description, and never add your own
 `/robots.txt` or `/sitemap.xml` route: the owner's settings would stop reaching that page and the two would drift
-apart. If a page is missing a title, that is for the owner's tab, not for you.
+apart. For an explicit SEO request, change the supported settings through the tools above.
+
+MonstarX derives private discovery paths from route guards, including inherited layouts and called server helpers,
+after builds and again for the exact source being published or exported. Those paths get noindex and stay out of
+the sitemap and AI discovery links without changing owner settings. Keep authentication enforced on the server;
+SEO settings do not protect data. A page with no access guard remains public even if its name sounds internal.
+For additional owner-requested exclusions, inspect the app's real routes and access guards rather than guessing
+from their names. Use the route patterns returned by get_seo_settings: set noindex for confirmed private
+pages and add the requested paths to sitemap.exclude and robots.disallow, preserving public pages and unrelated
+exclusions. Verify rendered robots metadata and /sitemap.xml, /robots.txt and /llms.txt. A custom robots policy
+remains authoritative; report that instead of claiming a disallow-list patch changed the custom file.
+
+For a social card, use an existing publicly served image or create a real image asset (1200×630 recommended),
+then set image, imageAlt and twitterCard: 'summary_large_image'. Verify that the URL serves image data and that
+the rendered Open Graph and Twitter tags point to it. Never invent an asset URL. After publishing, verify the live
+metadata and crawl files; a preview check alone does not prove the published site changed.
 
 The one case where a page sets its own `head()` is a title built from data it loads (`"{post.title} — Blog"`). Then
 build the title from that data and leave everything else — description, canonical, Open Graph, structured data — to
@@ -90,6 +150,91 @@ resolved title, description and questions; `structuredData(path)` the JSON-LD it
 back to before its owner has filled anything in, and `GEO_CRAWLERS` is the list of AI answer-engine crawlers
 `robots.txt` names one by one.
 
+## Hosted checkout and Stripe
+
+Use the managed helpers rather than writing raw Stripe fetches or redirecting a preview iframe. They ship in existing
+and new projects; the project's own billing routes and order schema still need to use them. They do not create billing
+tables, provision subscriptions or verify webhooks for the app.
+
+Server code imports from `@/lib/monstarx/stripe.server` **inside** a server function handler or server route, never a
+browser module. `stripeRequest<T>('/v1/…', { method, params, idempotencyKey, timeoutMs })` calls Stripe's fixed API
+origin; parameters are a `URLSearchParams` or string-valued record. The default deadline is 15 seconds, maximum 60,
+including the response body. `StripeRequestError` exposes `code`, `outcome`, `recovery`, and optional HTTP `status` and
+safe `requestId`, without provider response bodies or credentials. Translate these into the app's language.
+
+For example, inside a server function's `.handler(async () => { … })`, load the helper with
+`const { retrieveCheckoutSession } = await import('@/lib/monstarx/stripe.server')`, then authorize the order and call it.
+
+`createCheckoutSession(params, { idempotencyKey, timeoutMs?, expected?, allowedCheckoutHosts? })` creates hosted
+Checkout. `retrieveCheckoutSession(sessionId, options?)` and `reconcileCheckoutSession(sessionId, options?)` only read
+an existing session. Their `CheckoutSessionState` result has `state`, `providerStatus`, `paymentStatus`, `expiresAt`,
+`amountTotal`, `currency`, `clientReferenceId`, `paymentConfirmed` and `canStartNewAttempt`. Only `state: 'open'` has
+`url`. Pass `expected: { clientReferenceId, amountTotal, currency }` from the authorized stored order to reject a
+mismatched session. For custom Stripe domains, `allowedCheckoutHosts` is an explicit trusted server configuration,
+never a hostname supplied by a user or derived from the returned URL.
+
+For hosted Checkout, omit `payment_method_types` and use Stripe's configured payment methods.
+For a test-only payment flow, see **Main and Testing** below. Confirm payment from the saved
+session on the server even when the browser returns to the success page.
+
+Persist one order/attempt, its stable idempotency key and the exact Stripe request parameters **before** the first
+mutation. Authorize the account's ownership of the order before creating, retrieving or returning any session. Save
+the returned session ID before returning its URL. Keep that ID/key when a request is uncertain: a timeout or lost
+response may have succeeded. Never create a new attempt or key merely because the UI timed out. Reconcile the saved
+session first; if creation returned no ID, recover using the same persisted key and identical parameters while the
+key is still within Stripe's retention window. Keys may be pruned after 24 hours; older uncertain attempts need
+provider reconciliation rather than blind replay. The helpers do not retry automatically.
+
+Reconcile on the billing page's loader, before Resume, after returning from Stripe and when the pending page regains
+focus. An expired result has no Resume URL. Only a provider-confirmed expired session has `canStartNewAttempt: true`;
+elapsed local time alone must not authorize a replacement. Show `processing` while Stripe reports complete/unpaid
+or an unknown payment status. A return URL or `?success=1` never confirms payment. Even `paymentConfirmed` is only
+provider payment state: verify the order, amount/currency and subscription state, then grant entitlement once in a
+transaction. Verify signed webhooks separately and reconcile asynchronous changes server-side.
+
+The browser imports `useCheckout` from `@/lib/monstarx/checkout`. This is the hosted-checkout exception to `useAction`:
+
+```tsx
+const checkout = useCheckout(startCheckout, { reconcile: checkCheckout, timeoutMs: 30_000 })
+// Both project-owned server functions receive the SAME persisted order ID.
+// startCheckout returns { url } for an open session.
+// Only a verified unsent/rejected mutation may return { state: 'rejected', code }.
+// checkCheckout only reads/reconciles it: open { url }, processing, complete, expired
+// { canStartNewAttempt }, or unknown. It never creates another session.
+<button disabled={!checkout.canStart || !agreed}
+  onClick={() => checkout.run({ data: { orderId, agreed: true } })}>
+  {checkout.pending ? 'Preparing checkout…' : 'Continue'}
+</button>
+{checkout.link && <a {...checkout.link}>Continue to Stripe</a>}
+{(checkout.status === 'unknown' || checkout.status === 'processing') && <div role="status">
+  <p>Check your existing application before trying again.</p>
+  <button onClick={checkout.check}>Check application status</button>
+</div>}
+```
+
+Use labels in the app's language. Render the returned `link` whenever present, including `redirecting`: a blocked
+navigation can otherwise leave the user stranded. `checkoutLink(url, { allowedHosts? })` validates an HTTPS Stripe
+Checkout/portal URL and returns `{ href, target: '_blank', rel: 'noopener noreferrer' }`; extra exact hostnames must
+be trusted app configuration. `handoffCheckout(url, options?)` navigates a standalone app, but in an iframe returns
+the link with `status: 'ready'` for a **real user click**. It never calls `window.open` after awaiting a server reply,
+navigates the parent or weakens the iframe sandbox. Do not hide that link or replace it with a scripted popup.
+
+`useCheckout` returns `ready`, `canStart`, `pending`, `status`, `link`, `error`, `run(...args)` and `check()`. The default client
+deadline is 30 seconds (maximum 120); it stops the spinner but does not cancel or undo server work. Timeout/failure
+sets `status: 'unknown'`, blocks another create, and ignores late answers. `check()` uses the original arguments with
+`reconcile`; it never resubmits or automatically navigates. It also runs when the page regains focus/visibility while
+the in-memory attempt is ready, redirecting, unknown or processing. After a reload the hook has no saved arguments:
+the page loader must call the project's reconciliation action with the persisted order ID. An unknown recovery stays
+unknown. Processing/completed attempts cannot be created
+again; only confirmed expiry enables a fresh persisted attempt. `onReconciled(result)` can refresh project-owned
+billing UI. Error codes (`timeout`, `failed`, `invalid_url`, `recovery_failed`, `configuration`, `invalid_request`,
+`provider`) need localized feedback. A project's start action may return `{ state: 'rejected', code }` only after
+verifying a `StripeRequestError` has `outcome: 'not_sent'` or `'rejected'`; this enables correction/retry with
+`status: 'error'`. Never map an unknown outcome to rejected. Thrown exceptions and failed status reads stay unknown.
+Never infer
+completion from a navigation attempt. Check connected test checkout in both the preview iframe and a standalone tab;
+type checks and a page render do not verify that the external page opened.
+
 ## Buttons and actions
 
 Give every filled button (and link styled as a button) a foreground colour paired with its background: for example,
@@ -97,7 +242,8 @@ Give every filled button (and link styled as a button) a foreground colour paire
 button inherit text colour from a surrounding section: white text on a white button disappears. The starter gives
 unadorned buttons dark text as a fallback, but a styled button needs its own contrasting label and icon colour.
 
-Every button, form and toggle that calls a server function goes through `@/lib/actions`. Writing the call by hand is
+Every button, form and toggle that calls a server function goes through `@/lib/actions`, except hosted checkout,
+which uses `useCheckout` above. Writing the call by hand is
 the single most common way a generated app feels broken:
 
 ```tsx
@@ -121,6 +267,86 @@ const save = useAction(addTask, { onSuccess: () => setTitle('') })
 
 `run(...)` takes the arguments of the server function and returns nothing — never `await` it. It is ignored while
 the action is still running, so a form cannot be submitted twice, and `pending` is already on screen by then.
+
+Both action hooks bound the entire wait (including queued actions and loader refresh) to 30 seconds. Set
+`timeoutMs` for a legitimately longer operation, up to 120 seconds; use a persisted background job and a
+read-only status view for longer work. At the deadline, `pending` ends, optimistic changes roll back, and
+`uncertain` becomes true with a localized message. The server may still finish: this is not a failed or
+cancelled write. Late responses cannot call `onSuccess`, refresh loaders or clear the form. Queued writes
+are discarded, and further `run` calls on that hook instance are blocked, even after `clearError()`.
+
+Always render `error`, including when also showing a toast via `onError`. Provide a read-only way to inspect
+the saved record or job before starting a new attempt. Do not automatically retry, reset the hook with a new
+key, or reload to bypass uncertainty. Reset the action only after app-specific reconciliation establishes
+the previous outcome; durable idempotency and recovery belong on the server. Put navigation/form clearing
+in `onSuccess`, not inside the action function: the hook cannot undo side effects performed by your own code.
+Hosted payments must use `useCheckout` and `stripe.server` above, which recover the same saved attempt;
+the generic action deadline cannot recover an app's custom Stripe request.
+
+### Form validation and failure recovery
+
+Every new or changed form validates in the browser and independently on the server before any write.
+Share a schema in an app-owned module such as `src/lib/expense-input.ts`; use explicit messages in the app's
+language. Include required values, types, limits and rules between fields. Money is integer minor units:
+custom shares must total the expense exactly, not within a floating-point tolerance.
+
+`validateInput(schema, input)` from `@/lib/monstarx/validation` accepts a synchronous Zod-compatible schema.
+It returns `{ ok: true, data }` with parsed data or `{ ok: false, error }` with a safe summary and
+`fieldErrors` keyed by paths such as `amount` or `shares.0.amount`. Schemas must not put submitted values,
+credentials or internal diagnostics in their error messages. The action hooks use `inputIssues(error)` to
+recognize schema issue arrays, including serialized server errors. It returns the issues or `null`; use
+`messageOf` and the hooks’ `fieldErrors` for display rather than rendering raw issue objects.
+
+```tsx
+const save = useAction(saveExpense, {
+  validate: ({ data }) => validateInput(expenseInput, data),
+  onSuccess: () => closeForm(),
+})
+<form onSubmit={(event) => {
+  event.preventDefault()
+  save.run({ data: { totalCents, sharesCents } })
+}}>
+  <fieldset disabled={!save.ready}>
+    {/* Keep controlled inputs here. Associate field messages with aria-describedby/aria-invalid. */}
+    {save.fieldErrors.sharesCents ? <p id="shares-error">{save.fieldErrors.sharesCents}</p> : null}
+    <button type="submit">{save.pending ? 'Saving…' : 'Save'}</button>
+  </fieldset>
+  {save.error ? <p role="alert">{save.error}</p> : null}
+</form>
+```
+
+The server repeats the same check; never trust the client. For expected validation failures, return
+`{ error: checked.error }` instead of throwing a transport exception:
+
+```ts
+export const saveExpense = createServerFn({ method: 'POST' })
+  .inputValidator((input: unknown) => input)
+  .handler(async ({ data }) => {
+    const checked = validateInput(expenseInput, data)
+    if (!checked.ok) return { error: checked.error }
+    const user = await requireUser()
+    // Check authorization and current business constraints, then save checked.data.
+    return await persistExpense(user.id, checked.data)
+  })
+```
+
+For a rule found only on the server, return `{ error: invalidInput('This slot was just booked. Choose another time.',
+{ slot: 'Choose an available time.' }).error }`. Use the app's own language. Never return raw database errors.
+For a custom split, a shared refinement should attach the exact expected total to `sharesCents`, e.g.
+“Split amounts must total $120.00.” Include currency and the current expense amount.
+
+Both action hooks expose `error` and `fieldErrors`, and `clearError()` clears both. Client validation runs before
+the request or optimistic update. Server failures never call `onSuccess` or refetch loaders.
+Keep entered values and the form open on every failure. Reset, close or navigate only in `onSuccess`, not after
+`run()` (which returns immediately), in `finally`, or after an unchecked server result. Do not erase edits made
+while a request was pending. Use native constraints as additional feedback, not as the sole validation.
+If Save is disabled for invalid input, show why; a clickable Save may instead reveal errors without sending.
+
+`messageOf` translates network failures and safely summarizes schema errors; it never makes a connection
+failure look like invalid input. A failed connection may happen after the write committed. Do not automatically
+retry a mutation or claim that nothing saved; check for the saved record before trying again.
+Unexpected technical errors get a safe fallback; keep diagnostic details on the server.
+Verify invalid input, retained values, correction and one successful save in browser QA. A compile is not proof.
 
 ### Sign-in forms
 
@@ -185,7 +411,8 @@ const vote = useOptimisticAction({
 ```
 
 Render `vote.value`, not `post.votes`. If the call fails the old value comes back by itself and `vote.error` says
-why. Clicks are never ignored, and the calls reach the server in the order they were made.
+why. While the outcome is known, clicks are queued in order. A deadline cancels unsent clicks and blocks new
+writes until the app has reconciled the saved state, as described above.
 
 ### The rules
 
@@ -195,7 +422,7 @@ why. Clicks are never ignored, and the calls reach the server in the order they 
   but ignores clicks is what people report as "I have to press it twice".
 - One hook per item, inside that item's own component (`<PostCard>`, `<TodoItem>`). A single `busy` flag shared by a
   whole list freezes every other row while one of them saves.
-- Options: `refresh` (default true), `onSuccess(result)` (runs after the loaders refetched, with what the action
+- Options: `timeoutMs` (default 30,000; maximum 120,000), `refresh` (default true), `onSuccess(result)` (runs after the loaders refetched, with what the action
   returned), `onError(message)` (handle it yourself instead of reading `error`).
 - A thrown error is a failure, and so is a returned object whose `error` is set (`{ error: { message } }` or
   `{ error: 'That time was just taken' }`): `onSuccess` does not run and `error` holds the message.
@@ -255,8 +482,11 @@ why. Clicks are never ignored, and the calls reach the server in the order they 
   `requireUser()` throws `Please sign in to continue` when the request has no session; `currentUser()` returns
   `null` instead. A user is `{ id, email, name, image }` (`SessionUser`).
 - Keep the app's own rows per user with a `user_id` column holding `user.id`.
-- Never import `@/lib/auth`, `@/lib/session.server` or `@/lib/db` into a route or component module, only into
-  `src/server/*.ts` files whose exports are server functions.
+- `@/lib/db`, `@/lib/auth`, `@/lib/session.server`, `@/lib/email`, `@/lib/storage`, `@/lib/ai` and any `*.server.ts`
+  helper you add are server-only. A `src/server/*.ts` module whose exports are all server functions may import one at
+  the top (like `session.server` above), as long as it is only *used* inside handlers; otherwise `await import()` it
+  inside the handler. Never use one outside a handler in a file a route or component imports, or the production build
+  fails — `check_project` reports `server-only import reachable from the browser`.
 
 ### Where the app runs, and what that means for the session cookie
 
@@ -804,6 +1034,37 @@ MonstarX supplies a TanStack Start/Nitro build configuration for this app's Verc
   `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `MONSTARX_CF_RESOURCES` when a Cloudflare account is
   connected. The helpers above use them: never read, print or replace them yourself. Names starting with
   `MONSTARX_`, `BETTER_AUTH_` or `CLOUDFLARE_` are reserved.
+
+## Main and Testing
+
+The same code can run in both environments after a change is applied. Check the environment inside
+the server handler on every Testing-only action, including receipt tests. Keep the normal user and
+ownership checks. Return only the booleans needed to show or hide controls.
+
+```ts
+const isTesting = process.env.MONSTARX_TESTING === '1'
+const stripeSandbox = process.env.STRIPE_MODE === 'sandbox'
+```
+
+These two flags are safe to read on the server. Main also has a preview. `MONSTARX_PREVIEW`,
+`NODE_ENV`, `APP_ENV`, the hostname and key prefixes cannot identify Testing. With the Testing flag
+absent, hide Testing-only controls and refuse their actions on the server.
+
+Testing has separate data and secrets. Managed emails are recorded without delivery. Stripe runs in
+sandbox mode even before a test key is configured. Main can use sandbox mode too. Check
+`Boolean(process.env.STRIPE_SECRET_KEY)` separately on the server. Never gate checkout by parsing
+key prefixes. Stripe sandbox keys include `sk_test_`, `rk_test_` and temporary `rkcs_test_` keys.
+Verify the payment with the managed helper.
+
+In Testing, connector cards and the Cloud tab are unavailable. Have the owner add a sandbox
+`STRIPE_SECRET_KEY` in **Manage → Backend → Secrets** and choose **Apply to preview**.
+Testing supplies `STRIPE_MODE` automatically and rejects live keys.
+Never fall back to Main credentials. Distinguish a local simulation from a payment confirmed by Stripe.
+
+For **Apply to Main**, put required columns in the initial `CREATE TABLE`. Use simple column
+definitions and ordinary indexes on new tables. For a later optional column, use one new migration
+containing just `ALTER TABLE tablename ADD COLUMN columnname TEXT` (or another supported SQLite type).
+Leave off constraints and defaults. Keep sample records and data changes out of Testing migrations.
 
 ## The preview, and what your tools can see
 
